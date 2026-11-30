@@ -5,7 +5,10 @@ NYU ECE-GY 9143 High Performance Machine Learning, Fall 2026, by Xinyi Zhang and
 We distill reasoning traces from **DeepSeek-V4.1-Flash** (thinking mode) into **Qwen3.5-9B-Base** with LoRA. The
 comparison is against fine-tuning on MATH's human solutions, and we test whether deleting abandoned attempts and
 repeated work from the traces helps. Evaluation is on 90 post-release variants of MATH test problems, AIME 2026,
-HMMT February 2026, and MATH-500 as a reference. A systems part compares vLLM request scheduling strategies.
+HMMT February 2026, and MATH-500 as a reference. A systems part measures, on one A100, vLLM request scheduling
+(fixed groups against a continuously refilled queue), a loop early stop that frees a request's slot during
+generation, and sequence packing with fused linear-attention kernels for LoRA training. The main numbers are in
+[Results](#results).
 
 The frozen design (models, prompt, admission rules, cleaning rules, conditions, test sets, evaluation protocol)
 is in **[DESIGN.md](DESIGN.md)**.
@@ -32,6 +35,116 @@ is in **[DESIGN.md](DESIGN.md)**.
 | vLLM scheduling experiment (DESIGN.md §11) | done: the queue gives 2.05× the throughput of fixed groups at 32k |
 | LoRA training and evaluation cost (DESIGN.md §11.2) | done |
 | Loop early-stop estimate (exploratory, offline; DESIGN.md §12) | done |
+| Scheduling extension: workload size, slot count, second model (DESIGN.md §11.3) | done: the queue gives 1.50–3.26× |
+| Training time: sequence packing and fused linear-attention kernels (DESIGN.md §11.4) | done |
+| Sensitivity and seed split of the loop rule (exploratory, offline; DESIGN.md §12.1) | done |
+| Demo: the four conditions side by side on saved outputs (DESIGN.md §13) | done |
+| Online loop early stop in vLLM (DESIGN.md §14) | done |
+
+All planned experiments are finished.
+
+## Results
+
+Every number below is taken from [DESIGN.md](DESIGN.md), section by section. Except for the parts marked
+exploratory, each experiment's design was frozen there before it ran. GPU work ran on Colab A100s.
+
+### Accuracy (DESIGN.md §10)
+
+Accuracy at a 32,768-token budget, 3 training seeds for conditions 2–4, 8 samples per problem in tiers 1 and 2
+and 4 in tier 3. DESIGN.md §10 has the paired, clustered 95% intervals.
+
+| Condition | Tier 1 (89 scored variants) | Tier 2 (AIME + HMMT Feb 2026) | Tier 3 (MATH-500) |
+|---|---|---|---|
+| 1 base model, 4-shot | 0.567 | 0.012 | 0.505 |
+| 2 human solutions | 0.564 | 0.019 | 0.516 |
+| 3 raw teacher traces | **0.948** | **0.393** | **0.907** |
+| 4 cleaned teacher traces | 0.928 | 0.324 | 0.886 |
+
+- Training on teacher traces raises accuracy by 37–39 points over training on the human solutions, in every tier.
+- Training on the human solutions does not differ from the base model (paired difference 2 − 1: −0.4, +0.7 and
+  +1.1 points, every interval contains 0).
+- Cleaning the traces lowers accuracy in every tier (paired difference 3 − 4: +1.9, +6.9 and +2.1 points, every
+  interval above 0). Condition 4 trains on 72% of the tokens of condition 3, so this design cannot separate cleaner
+  traces from shorter ones.
+- On tier 2, 41% (condition 3) and 34% (condition 4) of outputs reach the 32k budget. In a post-hoc check
+  (DESIGN.md §10.1), 53% and 70% of these truncated outputs are loops or near-repetitive, and only 8 and 2 of them
+  contain a correct answer.
+
+### Request scheduling in vLLM (DESIGN.md §11.1, §11.3)
+
+Fixed groups (the next group starts when every request of the previous one has finished) against a queue that
+starts a waiting request whenever a slot is free. vLLM 0.21.0, A100 40GB, MATH dev 100 × k samples, 32k budget.
+
+| Model | Requests | Slots | Tokens/s, queue / fixed | Wall time, fixed / queue |
+|---|---|---|---|---|
+| condition 3 | 200 | 64 | 2.05 | 2.63 |
+| condition 3 | 600 | 64 | 3.17 | 3.39 |
+| condition 3 | 200 | 32 | 3.15 | 4.48 |
+| condition 3 | 200 | 128 | 1.50 | 1.81 |
+| condition 4 | 200 | 64 | 2.12 | 2.60 |
+| condition 4 | 600 | 64 | 3.26 | 3.81 |
+
+- Each fixed group waits for its longest output. At 200 requests and 64 slots, 56 of the 64 requests of the first
+  group had finished after 27 s, but the group took 516 s because one output ran to the 32k budget.
+- The gain grows with the workload (3.17–3.26× at 600 requests) and shrinks as slots are added (1.50× at 128). The
+  queue's wall time barely moves with the slot count (709, 642 and 632 s) because it is set by the longest single
+  output.
+- The two runs of each mode in §11.1 differ by less than 0.05%. §11.3 has one run per mode, so differences between
+  settings are described, not tested.
+
+### Training and evaluation cost (DESIGN.md §11.2)
+
+Training the nine LoRA adapters took 1.56 A100-hours in total; the ten final evaluations took 32.2 hours of job
+time, about 20 times as long. Generation dominates the cost of this study.
+
+### Training time: sequence packing and fused kernels (DESIGN.md §11.4)
+
+Epoch 1, seed 1, one run per arm. R: the padded microbatches of §8 on the PyTorch fallbacks; F: fused
+linear-attention kernels (`fla`, `causal_conv1d`, flash attention), same microbatches; P: as F, with the examples of
+each step packed into rows of at most 32,768 tokens and the sequence boundaries passed to every layer.
+
+| Group | Kernels: R / F time | Packing: F / P time | Forward passes, F → P |
+|---|---|---|---|
+| 2 human solutions | 0.960 | 1.158 | 314 → 124 |
+| 3 raw traces | 1.041 | 0.951 | 563 → 131 |
+
+- Packing keeps the examples apart: inside a packed row each example's loss is within 0.46% of the same example
+  run alone, while the same check without boundaries differs by up to 62%.
+- Packing saved 14% of the epoch for group 2 (F took 1.16× as long as P, below the padding bound of 1.28). For
+  group 3 the median step was 1.13× faster but the epoch was 5% slower.
+- The fused kernels made no clear difference (±4%) and used 6.4–6.7 GiB more device memory. Run-to-run variation
+  in one session is of the same size, so neither 4–5% difference is a result.
+
+### Loop early stop: offline estimate and online run (DESIGN.md §12, §12.1, §14)
+
+A rule that stops a request once its text repeats with a fixed period over at least max(2p, 1,500) characters. It
+was chosen after the final results, so it stays exploratory.
+
+- **Offline**, on the saved outputs of the final run (§12): no stop changes a grade, and the rule would save 8–22% of
+  the generated tokens of conditions 3 and 4 (per tier) and about half of those of condition 2. Over 81 parameter
+  settings (§12.1) no setting changes a grade; the one-step neighbours of the chosen setting move the saving by at
+  most 1.38 points, less than the differences between training seeds (up to 9.5 points).
+- **Online** in vLLM (§14): the rule is checked after every engine step and a stopped request is aborted, which
+  frees its slot. Tier 2 × 2 samples = 126 requests, 64 slots, one run per mode, A100 80GB.
+
+| Model | Tokens saved, predicted from saved outputs | Tokens saved, measured (on vs off) | Generation time saved | Requests stopped |
+|---|---|---|---|---|
+| condition 4 | 26.0% | 14.9% | 17.1% | 34 |
+| condition 3 | 13.8% | 12.0% | 19.7% | 17 |
+
+- Wall time fell more than tokens: with the stopped requests gone, preemptions fell to zero (from 1 and 7), peak
+  resident tokens fell by 40% and 29%, and tokens per second rose by 2.6% and 9.7%.
+- The prediction overshoots for condition 4 because a fresh generation batches differently and diverges from the
+  saved outputs (none of the 126 outputs of the run without the stop matches its saved counterpart), and the fresh
+  outputs looped less.
+- In the runs without the stop, no stop would have changed a grade.
+
+### Demo (DESIGN.md §13)
+
+A side-by-side replay of the four conditions on 10 problems drawn with a fixed seed (4 from tier 1, 4 from tier 2,
+2 from tier 3), from saved outputs of the final run; nothing is generated. Each output shows its tokens, finish
+reason, grade and, for conditions 2–4, where the loop rule would stop it. The texts are revealed at one constant
+token rate, not the recorded timing. Scripts are in `demo/` (see [F. Demo](#f-demo)).
 
 ## Quick check (offline, about 30 s, no GPU and no API)
 
@@ -57,7 +170,8 @@ Scripts find their inputs by relative path, and every data input is checked agai
 DESIGN.md                      frozen design
 reproduce_offline.py           one-shot offline reproduction check
 base_probe/                    few-shot probes of 9B-Base / 4B-Base on MATH dev 100 and MBPP val 90 (Colab GPU)
-training/                      LoRA training, adapter merge and dev evaluation (Colab GPU); not frozen yet
+training/                      LoRA training, merge, final evaluation and the systems experiments (Colab GPU)
+demo/                          side-by-side demo of the four conditions from saved outputs (Colab CPU + local)
 validation/
   eval_common.py               MATH loading, answer parsing and grading (math-verify); defines the train pool
   validation_{worker,controller}.py   post-trained Qwen3.5-9B check + vLLM vs HF throughput (Colab GPU)
@@ -105,7 +219,7 @@ Unzip `heavy_claude_full_work.zip` inside `heavy_claude_full/` so that `heavy_cl
 |---|---|---|
 | Local, any OS, Python ≥ 3.10 | stage 2, selection, cleaning, group 4, dry runs | standard library + `sympy` |
 | Colab CPU (Linux) | test-freeze stage 1, math-verify checks, teacher API runs | `math-verify==0.9.0`, `datasets==4.8.5`, `huggingface_hub==1.33.0`, `transformers==5.17.0`, `tokenizers==0.23.2` |
-| Colab A100 | base probes / validation | `vllm==0.21.0`, `transformers==5.17.0`, `tokenizers==0.23.2`, `math-verify==0.9.0` |
+| Colab A100 | base probes, validation, training, final evaluation, systems experiments (stacks in section E) | `vllm==0.21.0`, `transformers==5.17.0`, `tokenizers==0.23.2`, `math-verify==0.9.0` |
 
 - math-verify uses `signal.alarm`, so anything that grades must run on Linux in the main thread.
 - Each Colab cell installs its own pins and checks the recorded SHA-256 of its inputs before running.
@@ -230,7 +344,7 @@ DESIGN.md §8–§9.
 | `final_stats.py` | Combines the runs: accuracy per condition, tier and budget (mean over problems of the mean over seeds and samples), truncation rate, output length, and paired, clustered 95% intervals (Miller 2024; tier 1 clustered by source problem). CPU only. |
 | `run_final.py` | The final stage: copies the seed-1 adapters of the tuning run, trains seeds 2 and 3 (groups 3, 4 and 2; 2e-4, 1 epoch), merges and evaluates the 9 models with `final_eval.py` (with the loss check), evaluates condition 1, and runs `final_stats.py`. Skips finished jobs when run again and copies the results to Drive after every job. |
 | `colab_final_cell.py` | One Colab cell that checks every input by SHA-256 (scripts and test files from this repository, training data from the Drive folder), restores earlier results from Drive on a new runtime, starts `run_final.py` in the background and follows its log. Needs Google Drive mounted. |
-| `colab_trunc_check.py` | Post-hoc look at the tier 2 outputs of conditions 3 and 4 that hit the 32k budget (DESIGN.md §10.1): exact loops, zlib ratio of the tail, and every `oxed{}` graded with math-verify. Reads the final run in `MyDrive/hpml_final` and writes `analysis/trunc_tier2/` there. CPU only. |
+| `colab_trunc_check.py` | Post-hoc look at the tier 2 outputs of conditions 3 and 4 that hit the 32k budget (DESIGN.md §10.1): exact loops, zlib ratio of the tail, and every `\boxed{}` graded with math-verify. Reads the final run in `MyDrive/hpml_final` and writes `analysis/trunc_tier2/` there. CPU only. |
 | `sched_bench.py` | The scheduling benchmark of DESIGN.md §11: fixed groups of 64 requests versus a continuously refilled queue on one vLLM engine, MATH dev 100 × 2 samples, at 32k and 8k tokens. Records throughput, per-request first-token and finish times, slot use, resident tokens, preemptions and GPU memory, and checks accuracy. |
 | `lora_cost.py` | LoRA training and evaluation cost from the records of the final run (time, tokens per second, peak memory). CPU only. |
 | `early_stop_estimate.py` | Offline, exploratory estimate of a loop early-stop rule on the saved final outputs (DESIGN.md §12). CPU only. |
@@ -241,6 +355,20 @@ DESIGN.md §8–§9.
 | `pack_bench.py` | Training-time comparison of DESIGN.md §11.4 (timing only). Gates: kernels in use, the check losses of the fused stack against the §8 stack, and per-example losses inside packed rows against the same examples alone (with a no-boundary control). Arms F (fused linear-attention kernels and per-example flash attention, §8 microbatches) and P (as F, the examples of each step packed first-fit into rows of at most 32,768 tokens, sequence boundaries passed to every layer), epoch 1, seed 1. Also summarizes the arms. |
 | `run_pack.py` | Builds the §8 stack and the fused stack, runs the gates, then arms R (`train_lora.py`, unchanged), F and P for groups 2 and 3, each after a balance check, and the summary. Skips finished jobs when run again and copies the results to Drive. |
 | `colab_pack_cell.py` | One Colab cell that checks the scripts and the training data by SHA-256, starts `run_pack.py` in the background, follows its log and asks for the balance answer before each arm. Needs Google Drive mounted. |
+| `sched_ext.py` | The scheduling extension of DESIGN.md §11.3: reuses the step loop and statistics of `sched_bench.py` and varies the workload size (MATH dev 100 × k samples), the slot count and the runs; one fixed and one queue run per cell, 32k budget. |
+| `run_ext.py` | Runs the five §11.3 cells in the frozen order: merges the condition 3 / seed 1 adapter (cells 1–3 at 64, 32 and 128 slots), then the condition 4 / seed 1 adapter (cells 4 and 5), with a balance check before each cell; skips finished jobs and copies the results to Drive. |
+| `colab_ext_cell.py` | One Colab cell that checks the scripts by SHA-256, starts `run_ext.py` in the background and follows its log. Needs Google Drive mounted with the final run in `MyDrive/hpml_final`. |
+| `loopstop_bench.py` | The online loop early stop of DESIGN.md §14: tier 2 × 2 samples (126 requests) in queue mode at 64 slots, with the §12 rule checked after every engine step. *off* only records where the rule would stop; *on* aborts the request there and frees its slot. Includes the checker and abort gates. |
+| `run_loopstop.py` | Runs §14: merge of the condition 4 / seed 1 adapter, its off and on runs, then the same for condition 3 (on, then off), with the prediction written before each engine loads; skips finished jobs and copies the results to Drive. |
+| `colab_loopstop_cell.py` | One Colab cell that checks the scripts and the test files by SHA-256, starts `run_loopstop.py` in the background and follows its log. Needs Google Drive mounted with the final run in `MyDrive/hpml_final`. |
+
+### F. Demo
+
+| Script | What it does |
+|---|---|
+| `demo/demo_extract.py` | Draws the demo problems with the fixed seed of DESIGN.md §13 and extracts sample 0 of each condition from the saved final-run outputs (checked by SHA-256), with tokens, finish reason, grade, the §12 stop point and per-problem accuracy. Writes `demo_data.json`. CPU only. |
+| `demo/colab_demo_cell.py` | Colab CPU cell that checks the scripts by SHA-256 and runs `demo_extract.py` over `MyDrive/hpml_final/evals`, writing to `MyDrive/hpml_demo`. |
+| `demo/build_demo_page.py` | Builds one self-contained HTML page from `demo_data.json` and the frozen test files (checked by SHA-256): the problem, the four outputs side by side and a player at one constant token rate. No network access. |
 
 ## References
 
