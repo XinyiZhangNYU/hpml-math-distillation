@@ -738,7 +738,7 @@ those of §12.
 
   On seeds 2 and 3 the chosen setting saves 0.4–1.3 points more than the §12 setting in every condition, and the §12
   setting shows the same spread across seeds. The misses come from how much the outputs of each seed loop, not from
-  the parameters: the saved share of a condition differs between seeds by up to 9.5 points under the §12 setting
+  the parameters: the saved share of a condition differs between seeds by up to 11.5 points under the §12 setting
   and 11.3 points under the chosen one.
 - **Reading:** around the §12 setting, the loop rule's estimate depends little on its parameters, and in this grid it
   never changes a grade or stops a finished output. How much it saves is a property of each trained model and its

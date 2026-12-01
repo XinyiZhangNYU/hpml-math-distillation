@@ -123,7 +123,7 @@ was chosen after the final results, so it stays exploratory.
 - **Offline**, on the saved outputs of the final run (§12): no stop changes a grade, and the rule would save 8–22% of
   the generated tokens of conditions 3 and 4 (per tier) and about half of those of condition 2. Over 81 parameter
   settings (§12.1) no setting changes a grade; the one-step neighbours of the chosen setting move the saving by at
-  most 1.38 points, less than the differences between training seeds (up to 9.5 points).
+  most 1.38 points, less than the differences between training seeds (up to 11.5 points).
 - **Online** in vLLM (§14): the rule is checked after every engine step and a stopped request is aborted, which
   frees its slot. Tier 2 × 2 samples = 126 requests, 64 slots, one run per mode, A100 80GB.
 
